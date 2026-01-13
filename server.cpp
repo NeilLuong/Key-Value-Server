@@ -8,117 +8,327 @@
 #include <sys/socket.h>
 #include <netinet/ip.h>
 #include <netinet/in.h>
+#include <vector>
+#include <poll.h>
+#include <fcntl.h>
+#include <string>
+#include <map>
 
 const size_t k_max_msg = 8192;
+const size_t k_max_args = 200 * 1000;
 
-static int32_t read_full(int fd, char *buf, size_t n)
+[[maybe_unused]] static void msg(const char *msg);
+
+struct Conn
 {
-    while (n > 0)
-    {
-        ssize_t rv = read(fd, buf, n);
-        if (rv < 0)
-        {
-            return rv;
-        }
-        n -= rv;
-        buf += rv;
-    }
+    int fd = -1;
+    bool want_read = false;
+    bool want_write = false;
+    bool want_close = false;
 
-    return 0;
-}
+    std::vector<uint8_t> incoming;
+    std::vector<uint8_t> outgoing;
+};
 
-static int32_t write_all(int fd, char *buf, size_t n)
+struct Response
 {
-    while (n > 0)
-    {
-        ssize_t rv = write(fd, buf, n);
-        if (rv < 0)
-        {
-            return rv;
-        }
-        n -= rv;
-        buf += rv;
-    }
-    return 0;
-}
+    uint32_t status = 0;
+    std::vector<uint8_t> data;
+};
 
-static void msg(const char *msg)
+enum
 {
-    fprintf(stderr, "%s\n", msg);
-}
+    RES_OK = 0,
+    RES_ERR = 1, // error
+    RES_NX = 2,  // key not found
+};
 
-static int32_t handle_request(int connfd)
-{
-    char rbuf[4];
-
-    int32_t rb = read_full(connfd, rbuf, 4);
-    if (rb < 0)
-    {
-        msg("read_full() err");
-        return rb;
-    }
-
-    uint32_t msg_length = 0;
-    memcpy(&msg_length, rbuf, 4);
-    if ((size_t)msg_length > k_max_msg)
-    {
-        msg("msg too long");
-        return -1;
-    }
-
-    char rbbuf[k_max_msg + 1];
-    int32_t rbb = read_full(connfd, rbbuf, msg_length);
-    if (rbb < 0)
-    {
-        msg("read_full() body failed");
-        return rbb;
-    }
-
-    rbbuf[msg_length] = '\0';
-
-    printf("client says: %s\n", rbbuf);
-
-    char wbbuf[] = "OK";
-    uint32_t response_length = (uint32_t)strlen(wbbuf);
-    char wbuf[4 + sizeof(wbbuf)];
-    memcpy(wbuf, &response_length, 4);
-    memcpy(&wbuf[4], wbbuf, response_length);
-
-    int32_t wb = write_all(connfd, wbuf, 4 + response_length);
-    if (wb < 0)
-    {
-        msg("write_all() failed");
-        return wb;
-    }
-
-    return 0;
-}
-
-// static void do_something(int connfd)
-// {
-//     char rbuf[64] = {};
-//     ssize_t n = read(connfd, rbuf, sizeof(rbuf) - 1);
-//     if (n < 0)
-//     {
-//         msg("read() error");
-//         return;
-//     }
-//     printf("client says: %s\n", rbuf);
-
-//     char wbuf[] = "Hello World";
-//     ssize_t wn = write(connfd, wbuf, strlen(wbuf));
-//     if (wn < 0)
-//     {
-//         msg("write() error");
-//         return;
-//     }
-// }
+static bool try_one_request(Conn *conn);
 
 static void die(const char *msg)
 {
     int err = errno;
     fprintf(stderr, "[%d] %s\n", err, msg);
     abort();
+}
+
+static void fd_set_nb(int fd)
+{
+    errno = 0;
+    int flags = fcntl(fd, F_GETFL, 0);
+    if (errno)
+    {
+        die("fcntl error");
+        return;
+    }
+
+    flags |= O_NONBLOCK;
+
+    errno = 0;
+    (void)fcntl(fd, F_SETFL, flags);
+    if (errno)
+    {
+        die("fcntl error");
+    }
+}
+
+// append to the back
+static void
+buf_append(std::vector<uint8_t> &buf, const uint8_t *data, size_t len)
+{
+    buf.insert(buf.end(), data, data + len);
+}
+// remove from the front
+static void buf_consume(std::vector<uint8_t> &buf, size_t n)
+{
+    buf.erase(buf.begin(), buf.begin() + n);
+}
+
+static bool read_u32(const uint8_t *&cur, const uint8_t *end, uint32_t *out)
+{
+    if (!out || cur + 4 > end)
+    {
+        return false;
+    }
+    memcpy(out, cur, 4);
+    return true;
+}
+
+static bool read_str(const uint8_t *&cur, const uint8_t *end, size_t n, std::string &out)
+{
+    if (cur + n > end)
+    {
+        return false;
+    }
+    out.assign(cur, cur + n);
+    return true;
+}
+
+static void handle_write(Conn *conn)
+{
+    ssize_t rv = write(conn->fd, conn->outgoing.data(), conn->outgoing.size());
+    if (rv < 0 && errno == EAGAIN)
+    {
+        return; // actually not ready
+    }
+
+    if (rv < 0)
+    {
+        msg("write() error");
+        conn->want_close = true; // error handling
+        return;
+    }
+
+    buf_consume(conn->outgoing, (size_t)rv);
+
+    if (conn->outgoing.size() == 0)
+    { // all data written
+        conn->want_read = true;
+        conn->want_write = false;
+    } // else: want write
+}
+
+static void handle_read(Conn *conn)
+{
+    uint8_t buf[64 * 1024];
+    ssize_t rv = read(conn->fd, buf, sizeof(buf));
+    if (rv < 0 && errno == EAGAIN)
+    {
+        return; // try again later
+    }
+
+    if (rv < 0)
+    { // handle IO error (rv < 0) or EOF (rv == 0)
+        msg("read() error");
+        conn->want_close = true;
+        return;
+    }
+
+    // handle EOF
+    if (rv == 0)
+    {
+        if (conn->incoming.size() == 0)
+        {
+            msg("client closed");
+        }
+        else
+        {
+            msg("unexpected EOF");
+        }
+        conn->want_close = true;
+        return; // want close
+    }
+
+    buf_append(conn->incoming, buf, (size_t)rv);
+
+    while (try_one_request(conn))
+    {
+    }
+
+    if (conn->outgoing.size() > 0)
+    { // has a response
+        conn->want_read = false;
+        conn->want_write = true;
+        handle_write(conn);
+    } // else: want read
+}
+
+static int32_t parse_req(const uint8_t *data, size_t size, std::vector<std::string> &out)
+{
+    const uint8_t *end_of_payload = data + size;
+    uint32_t n = 0;
+    if (!read_u32(data, end_of_payload, &n))
+    {
+        msg("cannot read how many pairs");
+        return -1;
+    }
+    data += 4;
+
+    if (n > k_max_args)
+    {
+        msg("too many pairs");
+        return -1;
+    }
+
+    for (auto i = 0; i < (int)n; i++)
+    {
+        uint32_t msglen = 0;
+        if (!read_u32(data, end_of_payload, &msglen))
+        {
+            msg("failed to read");
+            return -1;
+        }
+
+        if (msglen > k_max_msg)
+        {
+            msg("ignore this msg because too long");
+            // If the middle message is too long, this program breaks catastrophically
+            return -1;
+        }
+
+        data += 4;
+
+        std::string actual_msg = {};
+        if (!read_str(data, end_of_payload, msglen, actual_msg))
+        {
+            msg("failed to read");
+            return -1;
+        }
+
+        out.push_back(actual_msg);
+        data += msglen;
+    }
+
+    if (data != end_of_payload)
+    {
+        return -1; // trailing garbage
+    }
+
+    return 0;
+}
+
+// placeholder; implemented later
+static std::map<std::string, std::string> g_data;
+
+static void do_request(std::vector<std::string> &cmd, Response &out)
+{
+    if (cmd.size() == 2 && cmd[0] == "get")
+    {
+        auto it = g_data.find(cmd[1]);
+        if (it == g_data.end())
+        {
+            out.status = RES_NX; // not found
+            return;
+        }
+        const std::string &val = it->second;
+        out.data.assign(val.begin(), val.end());
+    }
+    else if (cmd.size() == 3 && cmd[0] == "set")
+    {
+        g_data[cmd[1]].swap(cmd[2]);
+    }
+    else if (cmd.size() == 2 && cmd[0] == "del")
+    {
+        g_data.erase(cmd[1]);
+    }
+    else
+    {
+        out.status = RES_ERR; // unrecognized command
+    }
+}
+
+static void make_response(const Response &resp, std::vector<uint8_t> &out)
+{
+    uint32_t resp_len = 4 + (uint32_t)resp.data.size();
+    buf_append(out, (const uint8_t *)&resp_len, 4);
+    buf_append(out, (const uint8_t *)&resp.status, 4);
+    buf_append(out, resp.data.data(), resp.data.size());
+}
+
+static bool try_one_request(Conn *conn)
+{
+    if (conn->incoming.size() < 4)
+    {
+        return false;
+    }
+
+    uint32_t len = 0;
+    memcpy(&len, conn->incoming.data(), 4);
+    if (len > k_max_msg)
+    {
+        msg("too long");
+        conn->want_close = true;
+        return false;
+    }
+    if (conn->incoming.size() < 4 + len)
+    {
+        return false;
+    }
+
+    const uint8_t *request = &conn->incoming[4];
+
+    // got one request, do some application logic
+    std::vector<std::string> cmd;
+    if (parse_req(request, len, cmd) < 0)
+    {
+        msg("bad request");
+        conn->want_close = true;
+        return false; // want close
+    }
+
+    Response resp;
+    do_request(cmd, resp);
+    make_response(resp, conn->outgoing);
+
+    buf_consume(conn->incoming, 4 + len);
+    return true;
+}
+
+static Conn *handle_accept(int fd)
+{
+    struct sockaddr_in client_addr = {};
+    socklen_t addrlen = sizeof(client_addr);
+    int connfd = accept(fd, (struct sockaddr *)&client_addr, &addrlen);
+    if (connfd < 0)
+    {
+        return NULL;
+    }
+
+    uint32_t ip = client_addr.sin_addr.s_addr;
+    fprintf(stderr, "new client from %u.%u.%u.%u:%u\n",
+            ip & 255, (ip >> 8) & 255, (ip >> 16) & 255, ip >> 24,
+            ntohs(client_addr.sin_port));
+
+    fd_set_nb(connfd);
+    Conn *conn = new Conn();
+    conn->fd = connfd;
+    conn->want_read = true;
+    return conn;
+}
+
+[[maybe_unused]] static void msg(const char *msg)
+{
+    fprintf(stderr, "%s\n", msg);
 }
 
 int main()
@@ -144,27 +354,88 @@ int main()
         die("bind();");
     }
 
+    // set the listen fd to nonblocking mode
+    fd_set_nb(fd);
+
     rv = listen(fd, SOMAXCONN);
 
+    std::vector<Conn *> fd2conn;
+    // why one pointer and one struct
+    std::vector<struct pollfd> poll_args;
     while (true)
     {
-        struct sockaddr_in client_addr = {};
-        socklen_t addrlen = sizeof(client_addr);
-        int connfd = accept(fd, (struct sockaddr *)&client_addr, &addrlen);
-        if (connfd < 0)
+        poll_args.clear();
+
+        // first is the listening socket
+        struct pollfd pfd = {fd, POLLIN, 0};
+        poll_args.push_back(pfd);
+
+        // the rest are connection sockets
+        for (auto *conn : fd2conn)
         {
-            continue;
+            if (!conn)
+            {
+                continue;
+            }
+
+            struct pollfd pfd = {conn->fd, POLLERR, 0};
+            if (conn->want_read)
+            {
+                pfd.events |= POLLIN;
+            }
+
+            if (conn->want_write)
+            {
+                pfd.events |= POLLOUT;
+            }
+
+            poll_args.push_back(pfd);
         }
 
-        while (true) {
-            printf("Hello");
-            int32_t err = handle_request(connfd);
-            if (err) {
-                break;
+        int rv = poll(poll_args.data(), poll_args.size(), -1);
+        if (rv < 0 && errno == EINTR)
+        {
+            continue; // not an error
+        }
+
+        if (rv < 0)
+        {
+            die("poll");
+        }
+
+        if (poll_args[0].revents)
+        {
+            if (Conn *conn = handle_accept(fd))
+            {
+                if (fd2conn.size() <= static_cast<size_t>(conn->fd))
+                {
+                    fd2conn.resize(static_cast<size_t>(conn->fd) + 1);
+                }
+                fd2conn[conn->fd] = conn;
             }
         }
-        printf("Goodbye");
-        close(connfd);
+
+        for (size_t i = 1; i < poll_args.size(); i++)
+        {
+            uint32_t ready = poll_args[i].revents;
+            Conn *conn = fd2conn[poll_args[i].fd];
+            if (ready & POLLIN)
+            {
+                handle_read(conn);
+            }
+
+            if (ready & POLLOUT)
+            {
+                handle_write(conn);
+            }
+
+            if ((ready & POLLERR) || (conn->want_close))
+            {
+                close(conn->fd);
+                fd2conn[conn->fd] = NULL;
+                delete conn;
+            }
+        }
     }
 
     return 0;
