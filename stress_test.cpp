@@ -263,3 +263,13 @@ int main(int argc, char **argv) {
 
     return 0;
 }
+
+struct Node {
+    int value;
+    Node* next = nullptr;  // intrusive link
+    Node* prev = nullptr;
+};
+
+struct data {
+    Node* node;
+};
