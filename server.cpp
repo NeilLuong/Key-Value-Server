@@ -1,41 +1,38 @@
+// C standard library
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
 #include <errno.h>
+
+// POSIX
 #include <unistd.h>
 #include <arpa/inet.h>
 #include <sys/socket.h>
 #include <netinet/ip.h>
 #include <netinet/in.h>
-#include <vector>
 #include <poll.h>
 #include <fcntl.h>
+
+// C++ standard library
+#include <vector>
 #include <string>
 #include <map>
+
+// Hashtable
+#include "hash_table.h"
+
+// address of struct = address of member - offset of that member in the struct
+// used for intrusive data structure
+#define container_of(ptr, T, member) \
+    ((T *)((char *)(ptr)-offsetof(T, member)))
+
+typedef std::vector<uint8_t> Buffer;
 
 const size_t k_max_msg = 8192;
 const size_t k_max_args = 200 * 1000;
 
-[[maybe_unused]] static void msg(const char *msg);
-
-struct Conn
-{
-    int fd = -1;
-    bool want_read = false;
-    bool want_write = false;
-    bool want_close = false;
-
-    std::vector<uint8_t> incoming;
-    std::vector<uint8_t> outgoing;
-};
-
-struct Response
-{
-    uint32_t status = 0;
-    std::vector<uint8_t> data;
-};
-
+// Enum
 enum
 {
     RES_OK = 0,
@@ -43,7 +40,178 @@ enum
     RES_NX = 2,  // key not found
 };
 
+enum {
+    TAG_NIL = 0,    // nil
+    TAG_ERR = 1,    // error code + msg
+    TAG_STR = 2,    // string
+    TAG_INT = 3,    // int64
+    TAG_DBL = 4,    // double
+    TAG_ARR = 5,    // array
+};
+
+enum {
+    ERR_UNKNOWN = 1,    // unknown command
+    ERR_TOO_BIG = 2,    // response too big
+};
+
+// Structs
+struct Conn
+{
+    int fd = -1;
+    bool want_read = false;
+    bool want_write = false;
+    bool want_close = false;
+
+    Buffer incoming;
+    Buffer outgoing;
+};
+
+static struct {
+    HMap db;
+} g_data;
+
+struct Entry {
+    struct HNode node;
+    std::string key;
+    std::string value;
+};
+
+// Functions declaration
+[[maybe_unused]] static void msg(const char *msg);
+static bool entry_eq(HNode *lhs, HNode *rhs);
 static bool try_one_request(Conn *conn);
+static void die(const char *msg);
+static void fd_set_nb(int fd);
+static void buf_append(std::vector<uint8_t> &buf, const uint8_t *data, size_t len);
+static void buf_consume(std::vector<uint8_t> &buf, size_t n);
+static bool read_u32(const uint8_t *&cur, const uint8_t *end, uint32_t *out);
+static bool read_str(const uint8_t *&cur, const uint8_t *end, size_t n, std::string &out);
+static void handle_write(Conn *conn);
+static void handle_read(Conn *conn);
+static int32_t parse_req(const uint8_t *data, size_t size, std::vector<std::string> &out);
+static void do_request(std::vector<std::string> &cmd, Buffer &out);
+static bool try_one_request(Conn *conn);
+static Conn *handle_accept(int fd);
+static void do_get(std::vector<std::string> &cmd, Buffer &out);
+static void do_set(std::vector<std::string>& cmd, Buffer& out);
+static void do_del(std::vector<std::string>& cmd, Buffer& out);
+
+
+
+static void buf_append_u8(Buffer &out, uint8_t data) {
+    out.push_back(data);
+}
+
+static void buf_append_u32(Buffer &out, uint32_t data) {
+    buf_append(out, (const uint8_t *)&data, 4);
+}
+
+static void buf_append_i64(Buffer &buf, int64_t data) {
+    buf_append(buf, (const uint8_t *)&data, 8);
+}
+
+static void buf_append_dbl(Buffer &buf, double data) {
+    buf_append(buf, (const uint8_t *)&data, 8);
+}
+
+static void out_nil(Buffer &out) {
+    buf_append_u8(out, TAG_NIL);
+}
+
+
+static void out_str(Buffer &out, const char *s, size_t size) {
+    buf_append_u8(out, TAG_STR);
+    buf_append_u32(out, size);
+    buf_append(out, (uint8_t*)s, size);
+}
+
+static void out_int(Buffer &out, int64_t val) {
+    buf_append_u8(out, TAG_INT);
+    buf_append_i64(out, val);
+}
+
+[[maybe_unused]]static void out_dbl(Buffer &out, double val) {
+    buf_append_u8(out, TAG_DBL);
+    buf_append_dbl(out, val);
+}
+
+static void out_err(Buffer &out, uint32_t code, const std::string &msg) {
+    buf_append_u8(out, TAG_ERR);
+    buf_append_u32(out, code);
+    buf_append_u32(out, msg.size());
+    buf_append(out, (uint8_t*)msg.data(), msg.size());
+}
+
+[[maybe_unused]]static void out_arr(Buffer &out, uint32_t n) {
+    buf_append_u8(out, TAG_ARR);
+    buf_append_u32(out, n);
+}
+
+//FNV hash
+static uint64_t str_hash(const uint8_t *data, size_t len) {
+    uint32_t h = 0x811C9DC5;
+    for (size_t i = 0; i < len; i++) {
+        h = (h + data[i]) * 0x01000193;
+    }
+    return h;
+}
+
+static bool entry_eq(HNode *lhs, HNode *rhs) {
+    struct Entry* l = container_of(lhs, struct Entry, node);
+    struct Entry* r = container_of(rhs, struct Entry, node);
+    return l->key == r->key;
+}
+
+static void do_get(std::vector<std::string> &cmd, Buffer&out) {
+    Entry key;
+    key.key.swap(cmd[1]);
+    key.node.hcode = str_hash((uint8_t *)key.key.data(), key.key.size());
+
+    HNode* node = hm_lookup(&g_data.db, &key.node, &entry_eq);
+    if (!node) {
+        out_nil(out);
+        return;
+    }
+
+    const std::string &val = container_of(node, Entry, node)->value;
+    return out_str(out, val.data(), val.size());
+}
+
+static void do_set(std::vector<std::string>& cmd, Buffer& out) {
+    Entry entry;
+    entry.key.swap(cmd[1]);
+    entry.node.hcode = str_hash((uint8_t *)entry.key.data(), entry.key.size());
+
+    HNode* node = hm_lookup(&g_data.db, &entry.node, &entry_eq);
+    if (node) {
+        container_of(node, struct Entry, node)->value.swap(cmd[2]);
+    } else {
+        Entry *newEntry = new Entry();
+        newEntry->key.swap(entry.key);
+        newEntry->node.hcode = entry.node.hcode;
+        newEntry->value.swap(cmd[2]);
+        hm_insert(&g_data.db, &newEntry->node);
+    }
+
+    out_nil(out);
+}
+
+static void do_del(std::vector<std::string>& cmd, Buffer& out) {
+    Entry entry;
+    entry.key.swap(cmd[1]);
+    entry.node.hcode = str_hash((uint8_t*)entry.key.data(), entry.key.size());
+    HNode* node = hm_delete(&g_data.db, &entry.node, &entry_eq);
+    if (node) {
+        delete container_of(node, struct Entry, node);
+        out_int(out, 1);
+
+    } else {
+        out_int(out, 0);
+    }
+
+    
+}
+
 
 static void die(const char *msg)
 {
@@ -73,8 +241,7 @@ static void fd_set_nb(int fd)
 }
 
 // append to the back
-static void
-buf_append(std::vector<uint8_t> &buf, const uint8_t *data, size_t len)
+static void buf_append(std::vector<uint8_t> &buf, const uint8_t *data, size_t len)
 {
     buf.insert(buf.end(), data, data + len);
 }
@@ -227,42 +394,44 @@ static int32_t parse_req(const uint8_t *data, size_t size, std::vector<std::stri
     return 0;
 }
 
-// placeholder; implemented later
-static std::map<std::string, std::string> g_data;
 
-static void do_request(std::vector<std::string> &cmd, Response &out)
+static void do_request(std::vector<std::string> &cmd, Buffer &out)
 {
     if (cmd.size() == 2 && cmd[0] == "get")
     {
-        auto it = g_data.find(cmd[1]);
-        if (it == g_data.end())
-        {
-            out.status = RES_NX; // not found
-            return;
-        }
-        const std::string &val = it->second;
-        out.data.assign(val.begin(), val.end());
+        return do_get(cmd, out);
     }
     else if (cmd.size() == 3 && cmd[0] == "set")
     {
-        g_data[cmd[1]].swap(cmd[2]);
+        return do_set(cmd, out);
     }
     else if (cmd.size() == 2 && cmd[0] == "del")
     {
-        g_data.erase(cmd[1]);
+        return do_del(cmd, out);
     }
     else
     {
-        out.status = RES_ERR; // unrecognized command
+        out_err(out, ERR_UNKNOWN, "unrecognized command"); // unrecognized command
     }
 }
 
-static void make_response(const Response &resp, std::vector<uint8_t> &out)
-{
-    uint32_t resp_len = 4 + (uint32_t)resp.data.size();
-    buf_append(out, (const uint8_t *)&resp_len, 4);
-    buf_append(out, (const uint8_t *)&resp.status, 4);
-    buf_append(out, resp.data.data(), resp.data.size());
+static void response_begin(Buffer &out, size_t *header) {
+    *header = out.size();       // messege header position
+    buf_append_u32(out, 0);     // reserve space
+}
+static size_t response_size(Buffer &out, size_t header) {
+    return out.size() - header - 4;
+}
+static void response_end(Buffer &out, size_t header) {
+    size_t msg_size = response_size(out, header);
+    if (msg_size > k_max_msg) {
+        out.resize(header + 4);
+        out_err(out, ERR_TOO_BIG, "response is too big.");
+        msg_size = response_size(out, header);
+    }
+    // message header
+    uint32_t len = (uint32_t)msg_size;
+    memcpy(&out[header], &len, 4);
 }
 
 static bool try_one_request(Conn *conn)
@@ -296,13 +465,17 @@ static bool try_one_request(Conn *conn)
         return false; // want close
     }
 
-    Response resp;
-    do_request(cmd, resp);
-    make_response(resp, conn->outgoing);
+
+    size_t header_pos = 0;
+    response_begin(conn->outgoing, &header_pos);
+    do_request(cmd, conn->outgoing);
+    response_end(conn->outgoing, header_pos);
 
     buf_consume(conn->incoming, 4 + len);
     return true;
 }
+
+
 
 static Conn *handle_accept(int fd)
 {

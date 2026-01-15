@@ -52,7 +52,7 @@ static void hm_help_rehashing(HMap *hmap)
 {
     int work_done_count = 0;
 
-    while (work_done_count < k_rehashing_work && hmap->older.size > 0)
+    while (work_done_count < (int)k_rehashing_work && hmap->older.size > 0)
     {
         HNode **curr_buck = &hmap->older.tab[hmap->migrate_pos];
         if (*curr_buck == NULL)

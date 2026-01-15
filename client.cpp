@@ -11,6 +11,16 @@
 #include <string>
 #include <vector>
 
+enum
+{
+    TAG_NIL = 0, // nil
+    TAG_ERR = 1, // error code + msg
+    TAG_STR = 2, // string
+    TAG_INT = 3, // int64
+    TAG_DBL = 4, // double
+    TAG_ARR = 5, // array
+};
+
 static void msg(const char *msg)
 {
     fprintf(stderr, "%s\n", msg);
@@ -84,6 +94,109 @@ static int32_t send_req(int fd, const std::vector<std::string> &cmd)
     return write_all(fd, wbuf, 4 + len);
 }
 
+static int32_t print_response(const uint8_t *data, size_t size)
+{
+    if (size < 1)
+    {
+        msg("Bad response");
+        return -1;
+    }
+
+    switch (data[0])
+    {
+    case TAG_NIL:
+        msg("no data");
+        return 1;
+    case TAG_ERR:
+        if (size < 1 + 8)
+        {
+            msg("Bad error response");
+            return 1;
+        }
+        {
+            msg("Bad error response");
+            uint32_t code;
+            uint32_t len = 0;
+            memcpy(&code, &data[1], 4);
+            memcpy(&len, &data[1 + 4], 4);
+            if (size < 1 + 8 + len)
+            {
+                msg("Bad error response");
+                return -1;
+            }
+            printf("(err) %d %.*s\n", code, len, &data[1 + 8]);
+            return 1 + 8 + len;
+        }
+    case TAG_STR:
+        if (size < 1 + 4)
+        {
+            msg("Bad str response");
+            return 1;
+        }
+
+        {
+            uint32_t len = 0;
+            memcpy(&len, data + 1, 4);
+            if (size < 1 + 4 + len)
+            {
+                msg("Bad str response");
+                return 1;
+            }
+
+            printf("(str) %.*s\n", len, &data[1 + 4]);
+            return 1 + 4 + len;
+        }
+    case TAG_INT:
+        if (size < 1 + 8)
+        {
+            msg("Bad int response");
+            return 1;
+        }
+
+        {
+            int64_t num = 0;
+            memcpy(&num, data + 1, 8);
+            printf("(int) %ld\n", (long)num);
+            return 1 + 8;
+        }
+    case TAG_DBL:
+        if (size < 1 + 8)
+        {
+            msg("Bad dbl response");
+            return 1;
+        }
+
+        {
+            double dbl;
+            memcpy(&dbl, data + 1, 8);
+            printf("(dbl) %g\n", dbl);
+            return 1 + 8;
+        }
+    case TAG_ARR:
+        if (size < 1 + 4)
+        {
+            msg("Bad arr response");
+            return 1;
+        }
+
+        {
+            int len;
+            memcpy(&len, data + 1, 4);
+            int32_t cumulativebBytesRead = 0;
+            for (int i = 0; i < len; i++)
+            {
+
+                int32_t bytesRead = print_response(&data[5] + cumulativebBytesRead, size - 5 - cumulativebBytesRead);
+                cumulativebBytesRead += bytesRead;
+            }
+
+            return 1 + 4 + cumulativebBytesRead;
+        }
+    default:
+        msg("bad response");
+        return -1;
+    }
+}
 static int32_t read_res(int fd)
 {
     // 4 bytes header
@@ -119,16 +232,13 @@ static int32_t read_res(int fd)
         return err;
     }
 
-    // print the result
-    uint32_t rescode = 0;
-    if (len < 4)
+    int32_t rv = print_response((uint8_t *)&rbuf[4], len);
+    if (rv > 0 && (uint32_t)rv != len)
     {
         msg("bad response");
-        return -1;
+        rv = -1;
     }
-    memcpy(&rescode, &rbuf[4], 4);
-    printf("server says: [%u] %.*s\n", rescode, len - 4, &rbuf[8]);
-    return 0;
+    return rv;
 }
 
 int main(int argc, char **argv)
